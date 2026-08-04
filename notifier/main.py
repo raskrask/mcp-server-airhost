@@ -41,6 +41,12 @@ REMINDER_RUN = os.getenv("REMINDER_RUN", "false").lower() == "true"  # Cloud Sch
 REMINDER_DAYS_BEFORE = int(os.getenv("REMINDER_DAYS_BEFORE", "0"))  # チェックイン何日前から催促するか（0=当日のみ）
 JST = ZoneInfo("Asia/Tokyo")
 
+# airhost-mcp は min-instances=0 で運用しており、コールドスタート（実測 約46秒）が起こりうる。
+# 初回のトークン取得はそのコールドスタートを待ちきれるだけの余裕を持たせ、
+# それでも失敗した場合のみ一定時間待ってから1回だけ再試行する。
+TOKEN_FETCH_TIMEOUT_SECONDS = 60.0
+TOKEN_FETCH_RETRY_WAIT_SECONDS = 30.0
+
 
 # ── GCS 通知ステータス ─────────────────────────────────────────────────────────
 
@@ -87,6 +93,7 @@ async def fetch_access_token(client: httpx.AsyncClient) -> str:
         f"{MCP_BASE_URL}/oauth/authorize",
         params=auth_params,
         follow_redirects=False,
+        timeout=TOKEN_FETCH_TIMEOUT_SECONDS,
     )
     if r.status_code != 302:
         r.raise_for_status()
@@ -104,9 +111,23 @@ async def fetch_access_token(client: httpx.AsyncClient) -> str:
             "client_secret": MCP_CLIENT_SECRET,
             "redirect_uri": redirect_uri,
         },
+        timeout=TOKEN_FETCH_TIMEOUT_SECONDS,
     )
     r.raise_for_status()
     return r.json()["access_token"]
+
+
+async def fetch_access_token_with_retry(client: httpx.AsyncClient) -> str:
+    """airhost-mcp のコールドスタートを想定し、タイムアウト時は1回だけ待って再試行する。"""
+    try:
+        return await fetch_access_token(client)
+    except httpx.TimeoutException as e:
+        log.warning(
+            "アクセストークン取得タイムアウト（コールドスタート中の可能性）。%d秒待って再試行: %s",
+            int(TOKEN_FETCH_RETRY_WAIT_SECONDS), e,
+        )
+        await asyncio.sleep(TOKEN_FETCH_RETRY_WAIT_SECONDS)
+        return await fetch_access_token(client)
 
 
 # ── MCP 呼び出し ──────────────────────────────────────────────────────────────
@@ -210,7 +231,7 @@ async def run() -> None:
     bucket = gcs.bucket(GCS_BUCKET)
 
     async with httpx.AsyncClient() as client:
-        token = await fetch_access_token(client)
+        token = await fetch_access_token_with_retry(client)
         log.info("アクセストークン取得成功")
         client.headers.update({
             "Authorization": f"Bearer {token}",
