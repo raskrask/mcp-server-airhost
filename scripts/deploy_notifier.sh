@@ -119,7 +119,7 @@ create_or_update_scheduler "${JOB}-trigger" "${NORMAL_SCHEDULE}" "${NORMAL_BODY}
 echo
 echo "=== Done ==="
 echo "Job:       ${JOB}"
-echo "Schedule:  ${SCHEDULE} (Asia/Tokyo)"
+echo "Schedule:  reminder=${REMINDER_SCHEDULE} normal=${NORMAL_SCHEDULE} (Asia/Tokyo)"
 echo
 echo "手動実行:"
 echo "  gcloud run jobs execute ${JOB} --region ${REGION} --project ${PROJECT_ID}"
