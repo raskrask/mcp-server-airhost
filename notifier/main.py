@@ -1,7 +1,7 @@
 """
 宿泊者名簿 完了通知ジョブ
 
-MCP サーバー（Streamable HTTP）を呼び出し、Seamuの未来予約を走査。
+MCP サーバー（Streamable HTTP）を呼び出し、対象リスティングの未来予約を走査。
 is_complete=True かつ未通知の予約を LINE Messaging API で送信する。
 通知済みフラグは GCS に JSON ファイルとして保存する。
 """
@@ -40,6 +40,11 @@ GCS_PREFIX = os.getenv("GCS_NOTIFIER_PREFIX", "airhost-notifier/notified/")
 REMINDER_RUN = os.getenv("REMINDER_RUN", "false").lower() == "true"  # Cloud Scheduler側で実行ごとに指定
 REMINDER_DAYS_BEFORE = int(os.getenv("REMINDER_DAYS_BEFORE", "0"))  # チェックイン何日前から催促するか（0=当日のみ）
 JST = ZoneInfo("Asia/Tokyo")
+
+# サウナ付きプランがあるリスティングでは、通知にサウナ有無を明記する（カンマ区切りで複数可）。
+SAUNA_CHECK_LISTING_IDS = {
+    x.strip() for x in os.getenv("SAUNA_CHECK_LISTING_IDS", "").split(",") if x.strip()
+}
 
 # airhost-mcp は min-instances=0 で運用しており、コールドスタート（実測 約46秒）が起こりうる。
 # 初回のトークン取得はそのコールドスタートを待ちきれるだけの余裕を持たせ、
@@ -174,6 +179,24 @@ async def call_tool(client: httpx.AsyncClient, tool: str, args: dict):
     return items
 
 
+# ── サウナ有無判定（SAUNA_CHECK_LISTING_IDS 対象リスティングのみ） ──────────────
+
+async def has_sauna(client: httpx.AsyncClient, res: dict) -> bool:
+    """折り込みfolioにSauna明細があるか、rate_plan_nameに「サウナ」を含むかで判定する。
+
+    airhost-freee-daily-sales スキルのサウナ判定ロジックと同一基準:
+    folioのSauna明細を優先し、なければrate_plan_nameのフォールバックを見る。
+    """
+    folio = await call_tool(client, "get_folio", {"reservation_id": res["reservation_id"]})
+    for item in folio:
+        if item.get("type") != "invoice_item":
+            continue
+        description = item.get("description") or ""
+        if item.get("debit", 0) > 0 and ("Sauna" in description or "サウナ" in description):
+            return True
+    return "サウナ" in (res.get("rate_plan_name") or "")
+
+
 # ── LINE Messaging API ────────────────────────────────────────────────────────
 
 async def send_line_message(client: httpx.AsyncClient, user_id: str, text: str) -> None:
@@ -186,7 +209,9 @@ async def send_line_message(client: httpx.AsyncClient, user_id: str, text: str) 
     resp.raise_for_status()
 
 
-def build_message(listing_name: str, res: dict, reg: dict) -> str:
+def build_message(
+    listing_name: str, res: dict, reg: dict, sauna: bool | None = None
+) -> str:
     photo = "あり" if reg.get("main_guest_id_photo_url") else "なし"
     lines = [
         "【宿泊者名簿 完了】",
@@ -202,10 +227,14 @@ def build_message(listing_name: str, res: dict, reg: dict) -> str:
         f"名簿: {reg['completed_count']}/{reg['guest_count']}名 完了",
         f"本人確認書類: {photo}",
     ]
+    if sauna is not None:
+        lines.append(f"サウナ: {'あり' if sauna else 'なし'}")
     return "\n".join(lines)
 
 
-def build_reminder_message(listing_name: str, res: dict, reg: dict) -> str:
+def build_reminder_message(
+    listing_name: str, res: dict, reg: dict, sauna: bool | None = None
+) -> str:
     photo = "あり" if reg.get("main_guest_id_photo_url") else "なし"
     lines = [
         "【宿泊者名簿 未完了・本日チェックイン】",
@@ -219,8 +248,10 @@ def build_reminder_message(listing_name: str, res: dict, reg: dict) -> str:
         f"人数: {res['guests']}名",
         f"名簿: {reg['completed_count']}/{reg['guest_count']}名 完了",
         f"本人確認書類: {photo}",
-        "→ ゲストに入力を催促してください",
     ]
+    if sauna is not None:
+        lines.append(f"サウナ: {'あり' if sauna else 'なし'}")
+    lines.append("→ ゲストに入力を催促してください")
     return "\n".join(lines)
 
 
@@ -286,12 +317,19 @@ async def run() -> None:
                 log.warning("get_guest_registration 失敗 %s: %s", rid, e)
                 continue
 
+            sauna = None
+            if res["listing_id"] in SAUNA_CHECK_LISTING_IDS:
+                try:
+                    sauna = await has_sauna(client, res)
+                except Exception as e:
+                    log.warning("サウナ有無判定失敗 %s: %s", rid, e)
+
             if not reg.get("is_complete"):
                 days_until_checkin = (date.fromisoformat(res["check_in"]) - today).days
                 is_within_reminder_window = 0 <= days_until_checkin <= REMINDER_DAYS_BEFORE
                 if REMINDER_RUN and is_within_reminder_window:
                     listing_name = listing_name_map.get(res["listing_id"], res["listing_id"])
-                    message = build_reminder_message(listing_name, res, reg)
+                    message = build_reminder_message(listing_name, res, reg, sauna)
                     for uid in LINE_USER_IDS:
                         await send_line_message(client, uid.strip(), message)
                     log.info("催促LINE通知送信: %s → %d名", rid, len(LINE_USER_IDS))
@@ -300,7 +338,7 @@ async def run() -> None:
                 continue
 
             listing_name = listing_name_map.get(res["listing_id"], res["listing_id"])
-            message = build_message(listing_name, res, reg)
+            message = build_message(listing_name, res, reg, sauna)
             for uid in LINE_USER_IDS:
                 await send_line_message(client, uid.strip(), message)
             log.info("LINE通知送信: %s → %d名", rid, len(LINE_USER_IDS))
