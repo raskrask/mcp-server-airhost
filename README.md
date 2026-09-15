@@ -181,6 +181,29 @@ claude mcp add airhost --transport http https://<cloud-run-host>/mcp/
 
 ---
 
+## 依存関係の更新（マイナーバージョンアップ）
+
+npm の `npm update` に相当するのが `uv lock --upgrade`。`pyproject.toml` の制約
+（`mcp[cli]>=1.2.0,<2.0.0` のような範囲）を守ったまま、その範囲内で一番新しい
+バージョンに全依存関係を再解決して `uv.lock` を書き換える。
+
+```bash
+uv lock --upgrade        # uv.lock を最新の許容バージョンに更新
+git diff uv.lock          # 何が上がったか確認
+```
+
+Docker ビルド（`Dockerfile` の `uv sync --frozen`）はこの `uv.lock` に書かれた
+バージョンだけを厳密にインストールする。つまり `uv.lock` をコミットしない限り、
+デプロイのたびに依存関係が勝手に変わることはない（以前 `mcp` が無指定のまま
+`pip install .` していたときは、ビルドごとに毎回 PyPI の最新版を取りに行って
+いて、ある日 `mcp` のメジャーバージョンが上がった瞬間に本番が壊れた）。
+
+バージョンを上げたら、ローカルの `.venv`（`pip install -e ".[dev]"` で作った
+もの）も念のため `pip install -e ".[dev]" --upgrade` で追従させておくか、
+`.venv` を作り直す。
+
+---
+
 ## Cloud Run へのデプロイ
 
 ### 0. 事前準備（1 回だけ）
