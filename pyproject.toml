@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "MCP server for Airhost. Designed to run on Cloud Run with OAuth 2.1 / Auth0."
 requires-python = ">=3.11"
 dependencies = [
-    "mcp[cli]>=1.2.0",
+    "mcp[cli]>=1.2.0,<2.0.0",
     "fastmcp>=0.2.0",
     "fastapi>=0.110.0",
     "uvicorn[standard]>=0.27.0",
