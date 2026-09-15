@@ -60,6 +60,15 @@ def create_app() -> FastAPI:
         ),
         streamable_http_path=settings.mcp_mount_path,
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        # Cloud Run's load balancer silently closes idle SSE (Streamable HTTP)
+        # connections. In stateful mode, FastMCP keeps trying to reuse the old
+        # session id after an overnight idle gap, and the reconnect attempt
+        # gets rejected with 409 Conflict (see README "GET /mcp 409 loop"
+        # known issue). Stateless mode creates a fresh transport per request
+        # with no session to go stale, and json_response avoids relying on an
+        # SSE stream at all — both together remove this failure mode.
+        stateless_http=True,
+        json_response=True,
     )
 
     client = build_airhost_client(settings)
