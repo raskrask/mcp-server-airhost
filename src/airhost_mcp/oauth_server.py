@@ -27,7 +27,8 @@ Token storage
 -------------
 Refresh tokens are kept in a module-level dict (fast in-process lookup)
 AND persisted to GCS so they survive instance restarts / Cloud Run recycling.
-On startup, call ``load_refresh_tokens_from_gcs()`` to reload persisted tokens.
+On startup, call ``load_refresh_tokens_from_gcs()`` to register the bucket;
+persisted tokens are then looked up lazily, one blob per presented token.
 Authorization codes are short-lived (10 min) and are NOT persisted.
 """
 
@@ -74,44 +75,40 @@ def _rt_blob_name(token: str) -> str:
 
 
 async def load_refresh_tokens_from_gcs(bucket_name: str) -> None:
-    """Load all persisted refresh tokens from GCS into the in-memory dict.
+    """Register the GCS bucket used to persist refresh tokens.
 
-    Call once at application startup.  Expired tokens are skipped and
-    deleted from GCS lazily.
+    Tokens are NOT bulk-loaded at startup any more: every rotation leaves
+    blobs behind, and downloading hundreds of them one by one made cold starts
+    take 40-75 s (=> first-request timeouts with min-instances=0). Instead a
+    token is looked up lazily by its hash when it is presented
+    (see ``_gcs_load_rt``).
     """
     global _rt_gcs_bucket
     _rt_gcs_bucket = bucket_name
+    logger.info("oauth: refresh tokens are loaded lazily from GCS bucket %r", bucket_name)
 
+
+async def _gcs_load_rt(token: str) -> dict[str, Any] | None:
+    """Fetch a single persisted refresh token entry from GCS (None if absent)."""
+    if not _rt_gcs_bucket or not token:
+        return None
     try:
         from google.cloud import storage as gcs  # type: ignore[import-untyped]
-        client = gcs.Client()
-        bucket = client.bucket(bucket_name)
 
-        def _list_and_load() -> list[tuple[str, dict[str, Any]]]:
-            results = []
-            for blob in client.list_blobs(bucket_name, prefix=_RT_GCS_PREFIX):
-                try:
-                    data = blob.download_as_bytes()
-                    obj = json.loads(data.decode("utf-8"))
-                    # obj contains {token, client_id, exp}
-                    results.append((obj["token"], {"client_id": obj["client_id"], "exp": obj["exp"]}))
-                except Exception as exc:
-                    logger.warning("oauth: failed to read GCS token blob %s: %s", blob.name, exc)
-            return results
+        def _download() -> bytes | None:
+            blob = gcs.Client().bucket(_rt_gcs_bucket).blob(_rt_blob_name(token))
+            if not blob.exists():
+                return None
+            return blob.download_as_bytes()
 
-        items = await asyncio.to_thread(_list_and_load)
-        now = int(time.time())
-        loaded = 0
-        for token, entry in items:
-            if entry["exp"] < now:
-                # Expired — delete asynchronously
-                asyncio.create_task(_gcs_delete_rt(token))
-            else:
-                _refresh_tokens[token] = entry
-                loaded += 1
-        logger.info("oauth: loaded %d refresh token(s) from GCS bucket %r", loaded, bucket_name)
+        data = await asyncio.to_thread(_download)
+        if data is None:
+            return None
+        obj = json.loads(data.decode("utf-8"))
+        return {"client_id": obj["client_id"], "exp": obj["exp"]}
     except Exception as exc:
-        logger.error("oauth: failed to load refresh tokens from GCS: %s", exc)
+        logger.error("oauth: failed to load refresh token from GCS: %s", exc)
+        return None
 
 
 async def _gcs_save_rt(token: str, entry: dict[str, Any]) -> None:
@@ -169,7 +166,9 @@ async def _issue_refresh_token(client_id: str, ttl_days: int = 365) -> str:
         "exp": int(time.time()) + ttl_days * 86400,
     }
     _refresh_tokens[token] = entry
-    asyncio.create_task(_gcs_save_rt(token, entry))
+    # Await (not fire-and-forget): with min-instances=0 the instance may be
+    # frozen right after the response, which would lose the new token.
+    await _gcs_save_rt(token, entry)
     return token
 
 
@@ -309,13 +308,15 @@ def build_router() -> APIRouter:
         if grant_type == "refresh_token":
             entry = _refresh_tokens.pop(refresh_token, None)
             if entry is None:
+                entry = await _gcs_load_rt(refresh_token)
+            if entry is None:
                 return _error("invalid_grant", "unknown or expired refresh_token")
             if entry["exp"] < int(time.time()):
                 return _error("invalid_grant", "refresh_token expired")
             if entry["client_id"] != client_id:
                 return _error("invalid_grant", "client_id mismatch")
-            # Delete old token from GCS (fire-and-forget).
-            asyncio.create_task(_gcs_delete_rt(refresh_token))
+            # Rotate: delete the old token from GCS (awaited, see _issue_refresh_token).
+            await _gcs_delete_rt(refresh_token)
 
             access_token = _issue_access_token(
                 client_id, server_url,

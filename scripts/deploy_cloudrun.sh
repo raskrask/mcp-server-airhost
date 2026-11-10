@@ -59,7 +59,7 @@ DEPLOY_ARGS=(
   --platform managed
   --allow-unauthenticated
   --port 8080
-  --min-instances 1
+  --min-instances 0
   --max-instances 1
   --concurrency 4
   --cpu 2
